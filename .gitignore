@@ -12,10 +12,8 @@ venv/
 env/
 .env/
 
-# Model binaries — too large for git (host on cloud storage instead)
-*.keras
-*.pkl
-models/
+# Model binaries — tracked via Git LFS instead of ignored
+# *.keras and *.pkl are handled by .gitattributes (Git LFS)
 
 # Google API credentials
 credentials.json
