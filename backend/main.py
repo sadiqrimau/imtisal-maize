@@ -2,6 +2,10 @@
 IMTISAL Maize Price Prediction — FastAPI Backend
 Run: uvicorn main:app --reload --port 8000  (from backend/ directory)
      OR:  python main.py
+
+Model files are downloaded from Hugging Face Hub at startup when
+running on Render (or any host where the local models/ dir is absent).
+HF repo: https://huggingface.co/Alim-7/imtisal-maize-models
 """
 
 import csv, math, os, pickle, sys, datetime
@@ -13,14 +17,66 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-# ── resolve project root (backend/ lives one level below project root) ─────────
-BACKEND_DIR  = os.path.dirname(os.path.abspath(__file__))
-PROJECT_ROOT = os.path.dirname(BACKEND_DIR)
-MODELS_DIR   = os.path.join(PROJECT_ROOT, "models")
-DATA_CSV     = os.path.join(PROJECT_ROOT, "data", "output", "maize_master_clean.csv")
-
 # ── suppress TF noise ─────────────────────────────────────────────────────────
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+
+# ── paths ─────────────────────────────────────────────────────────────────────
+BACKEND_DIR  = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(BACKEND_DIR)
+
+# On Render: models live in /tmp/models (writable, ephemeral).
+# Locally:   models live in PROJECT_ROOT/models (pre-trained files present).
+_LOCAL_MODELS = os.path.join(PROJECT_ROOT, "models")
+MODELS_DIR    = _LOCAL_MODELS if os.path.isdir(_LOCAL_MODELS) else "/tmp/models"
+DATA_CSV      = os.path.join(PROJECT_ROOT, "data", "output", "maize_master_clean.csv")
+
+# ── Hugging Face config ───────────────────────────────────────────────────────
+HF_REPO_ID   = "Alim-7/imtisal-maize-models"
+MODEL_FILES  = [
+    "arima_model.pkl",
+    "rf_model.pkl",
+    "svm_model.pkl",
+    "lstm_model.keras",
+    "lstm_scaler.pkl",
+]
+
+
+def download_models_from_hf() -> None:
+    """
+    Download model files from Hugging Face Hub into MODELS_DIR.
+    Skips files that already exist locally (avoids re-downloading on warm restarts).
+    Only runs when MODELS_DIR != the local models/ folder (i.e. on Render).
+    """
+    if MODELS_DIR == _LOCAL_MODELS:
+        print("[models] Using local models directory — no HF download needed.")
+        return
+
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    print(f"[models] Downloading model files from HF Hub: {HF_REPO_ID}")
+
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        raise RuntimeError(
+            "huggingface_hub not installed. Add it to requirements.txt."
+        )
+
+    for fname in MODEL_FILES:
+        dest = os.path.join(MODELS_DIR, fname)
+        if os.path.exists(dest):
+            print(f"  [skip] {fname} already present.")
+            continue
+        print(f"  [download] {fname} ...", end=" ", flush=True)
+        hf_hub_download(
+            repo_id=HF_REPO_ID,
+            filename=fname,
+            repo_type="model",
+            local_dir=MODELS_DIR,
+        )
+        size_kb = os.path.getsize(dest) // 1024
+        print(f"done ({size_kb} KB)")
+
+    print("[models] All model files ready.")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Model store — loaded once at startup
@@ -190,7 +246,9 @@ def _arima_steps_ahead(train_end_date: str, target_year: int, target_month: int)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("\n[startup] Loading models and data ...")
+    print("\n[startup] Checking model files ...")
+    download_models_from_hf()          # no-op locally; downloads on Render
+    print("[startup] Loading models and data ...")
     store["models"]     = _load_all_models()
     store["historical"] = _load_historical()
     store["log_prices"] = [

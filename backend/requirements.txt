@@ -6,3 +6,4 @@ scikit-learn==1.8.0
 numpy==2.4.4
 pmdarima==2.1.1
 statsmodels==0.14.6
+huggingface_hub==1.8.0
