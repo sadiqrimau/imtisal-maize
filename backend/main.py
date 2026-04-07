@@ -485,6 +485,209 @@ def predict(req: PredictRequest):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Validation endpoints
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Test period: 2022-11-01 to 2024-05-01  (matches SVM/RF test set)
+TEST_START = "2022-11"
+TEST_END   = "2024-05"
+
+
+def _test_period_rows() -> list[dict]:
+    """Return historical rows that fall within the test period."""
+    rows = []
+    for r in store["historical"]:
+        d = r.get("date", "")[:7]   # "YYYY-MM"
+        if TEST_START <= d <= TEST_END:
+            rows.append(r)
+    return rows
+
+
+def _predict_svm_rf_for_row(model_key: str, r: dict, log_prices_up_to: list[float]) -> float:
+    """Run SVM or RF prediction for a single historical row using only
+    log-prices available at that point in time."""
+    m = store["models"][model_key]
+    month  = int(r["month"])
+    year   = int(r["year"])
+    cloud  = _safe_float(r.get("climate_cloud_amt", 0))
+    precip = _safe_float(r.get("design_avg_precip_mm", 0))
+    wind   = _safe_float(r.get("design_avg_wind_ms", 0))
+    temp   = _safe_float(r.get("temp_dbavg_c", 0))
+    feat   = _build_svm_rf_features(log_prices_up_to, month, year,
+                                    cloud, precip, wind, temp)
+    log_pred = float(m["model"].predict(feat)[0])
+    return round(math.exp(log_pred), 2)
+
+
+def _validation_for_model(model_key: str) -> list[dict]:
+    """
+    Replay the test period for one model and return a list of
+    {date, actual_price, predicted_price, model} dicts.
+
+    For SVM/RF  : rebuild features row-by-row using only train-time log-prices.
+    For ARIMA   : predict n steps ahead from train_end.
+    For LSTM    : step through with a growing prefix of actual data.
+    """
+    hist       = store["historical"]
+    model_data = store["models"][model_key]
+    test_rows  = _test_period_rows()
+    results    = []
+
+    # ── SVM / RF ──────────────────────────────────────────────────────────────
+    if model_key in ("svm", "rf"):
+        # Build the full log-price list up to (not including) the test period
+        # so that each test-step is predicted with exactly the information
+        # the model had at training time.
+        train_log_prices = []
+        for r in hist:
+            d = r.get("date", "")[:7]
+            if d < TEST_START:
+                p = _safe_float(r.get("fews_maize_price_ngn_kg", 0), 1)
+                train_log_prices.append(math.log(p) if p > 0 else 0.0)
+
+        # We need at least 12 training prices; if fewer just skip
+        if len(train_log_prices) < 12:
+            return []
+
+        # Rolling: after predicting each row, append the ACTUAL log-price
+        # so lag features stay realistic for the next step
+        rolling_log = list(train_log_prices)
+        for r in test_rows:
+            actual = _safe_float(r.get("fews_maize_price_ngn_kg", 0))
+            try:
+                pred = _predict_svm_rf_for_row(model_key, r, rolling_log)
+            except Exception:
+                pred = None
+            results.append({
+                "date"           : r["date"][:7],
+                "actual_price"   : round(actual, 2),
+                "predicted_price": pred,
+                "model"          : model_key.upper(),
+            })
+            # Append the actual log-price so future steps see real history
+            if actual > 0:
+                rolling_log.append(math.log(actual))
+
+    # ── ARIMA ─────────────────────────────────────────────────────────────────
+    elif model_key == "arima":
+        arima_model = model_data["model"]
+        train_end   = model_data["train_end_date"]   # e.g. "2022-07-01"
+        # Forecast enough steps to cover the entire test period
+        last_test_row = test_rows[-1] if test_rows else None
+        if not last_test_row:
+            return []
+        last_year  = int(last_test_row["year"])
+        last_month = int(last_test_row["month"])
+        n_steps    = _arima_steps_ahead(train_end, last_year, last_month)
+
+        try:
+            log_preds, _ = arima_model.predict(n_periods=n_steps, return_conf_int=True)
+        except Exception:
+            return []
+
+        # Map predictions back to test-period dates
+        # Step 1 is one month after train_end
+        from datetime import datetime, timedelta
+        end_dt   = datetime.strptime(train_end, "%Y-%m-%d")
+        step_dt  = (end_dt.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+        pred_map: dict[str, float] = {}
+        for i, lp in enumerate(log_preds):
+            key = step_dt.strftime("%Y-%m")
+            pred_map[key] = round(math.exp(float(lp)), 2)
+            step_dt = (step_dt.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+        for r in test_rows:
+            key    = r["date"][:7]
+            actual = _safe_float(r.get("fews_maize_price_ngn_kg", 0))
+            results.append({
+                "date"           : key,
+                "actual_price"   : round(actual, 2),
+                "predicted_price": pred_map.get(key),
+                "model"          : "ARIMA",
+            })
+
+    # ── LSTM ──────────────────────────────────────────────────────────────────
+    elif model_key == "lstm":
+        if model_data is None:
+            return []
+        scaler     = model_data["scaler"]
+        lstm_model = model_data["model"]
+        n_features = model_data["n_features"]
+
+        for r in test_rows:
+            actual = _safe_float(r.get("fews_maize_price_ngn_kg", 0))
+            month  = int(r["month"])
+            year   = int(r["year"])
+            cloud  = _safe_float(r.get("climate_cloud_amt", 0))
+            precip = _safe_float(r.get("design_avg_precip_mm", 0))
+            wind   = _safe_float(r.get("design_avg_wind_ms", 0))
+            temp   = _safe_float(r.get("temp_dbavg_c", 0))
+            try:
+                # Use all hist rows up to (not including) this row for context
+                date_key = r["date"][:7]
+                prefix   = [h for h in hist if h.get("date", "")[:7] < date_key]
+                seq      = _build_lstm_sequence(
+                    prefix, scaler, month, year,
+                    cloud, precip, wind, temp, n_features,
+                )
+                scaled_pred = float(lstm_model.predict(seq, verbose=0)[0][0])
+                dummy = np.zeros((1, n_features))
+                dummy[0, 0] = scaled_pred
+                log_pred = float(scaler.inverse_transform(dummy)[0, 0])
+                pred = round(math.exp(log_pred), 2)
+            except Exception:
+                pred = None
+            results.append({
+                "date"           : r["date"][:7],
+                "actual_price"   : round(actual, 2),
+                "predicted_price": pred,
+                "model"          : "LSTM",
+            })
+
+    return results
+
+
+@app.get("/api/validation", tags=["Validation"])
+def get_validation():
+    """
+    Replay the SVM model over the 2022-11 to 2024-05 test period.
+    Returns [{date, actual_price, predicted_price, model}] sorted by date.
+    """
+    return _validation_for_model("svm")
+
+
+@app.get("/api/validation/all", tags=["Validation"])
+def get_validation_all():
+    """
+    Replay all 4 models over the 2022-11 to 2024-05 test period.
+    Returns [{date, actual_price, svm, rf, arima, lstm}] sorted by date.
+    """
+    svm_rows   = {r["date"]: r for r in _validation_for_model("svm")}
+    rf_rows    = {r["date"]: r for r in _validation_for_model("rf")}
+    arima_rows = {r["date"]: r for r in _validation_for_model("arima")}
+    lstm_rows  = {r["date"]: r for r in _validation_for_model("lstm")}
+
+    all_dates = sorted(set(svm_rows) | set(rf_rows) | set(arima_rows) | set(lstm_rows))
+
+    out = []
+    for d in all_dates:
+        actual = (
+            svm_rows.get(d) or rf_rows.get(d) or
+            arima_rows.get(d) or lstm_rows.get(d) or {}
+        ).get("actual_price")
+        out.append({
+            "date"        : d,
+            "actual_price": actual,
+            "svm"         : svm_rows.get(d, {}).get("predicted_price"),
+            "rf"          : rf_rows.get(d, {}).get("predicted_price"),
+            "arima"       : arima_rows.get(d, {}).get("predicted_price"),
+            "lstm"        : lstm_rows.get(d, {}).get("predicted_price"),
+        })
+    return out
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Run
 # ══════════════════════════════════════════════════════════════════════════════
 
